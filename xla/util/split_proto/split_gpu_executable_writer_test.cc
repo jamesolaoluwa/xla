@@ -18,17 +18,23 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "riegeli/base/maker.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
+#include "riegeli/records/record_reader.h"
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
+#include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
+#include "xla/util/split_proto/split_proto.pb.h"
 #include "xla/util/split_proto/split_proto_reader.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -36,6 +42,7 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::tsl::proto_testing::EqualsProto;
 using ::tsl::proto_testing::ParseTextProtoOrDie;
 using ::xla::gpu::GpuExecutableProto;
@@ -313,6 +320,167 @@ TEST(SplitGpuExecutableWriterTest, MetadataPayloadsArePreserved) {
   EXPECT_EQ(read_module.payloads(
                 read_comp.instructions(1).metadata().metadata_payload().id()),
             "metadata_0");
+}
+
+TEST(SplitGpuExecutableWriterTest, ChunksLargeThunksAndPreservesOrder) {
+  GpuExecutableProto initial_executable;
+  initial_executable.set_module_name("chunked_thunks_module");
+  for (int i = 0; i < 5; ++i) {
+    gpu::ThunkProto* thunk = initial_executable.add_thunks();
+    thunk->mutable_thunk_info()->set_thunk_id(100 + i);
+    thunk->mutable_thunk_info()->set_profile_annotation(
+        std::string(40, static_cast<char>('a' + i)));
+  }
+
+  // Force multiple thunk chunk records while keeping each chunk small.
+  std::string serialized;
+  ASSERT_OK(WriteSplitGpuExecutable(
+      initial_executable,
+      std::make_unique<riegeli::StringWriter<>>(&serialized),
+      /*max_thunk_chunk_bytes=*/100));
+
+  // Verify the manifest offloaded the 5 ~48 B framed thunks into 3 chunks
+  // (2 + 2 + 1) beyond the 4 baseline records = 7 records total.
+  riegeli::RecordReader record_reader(
+      riegeli::Maker<riegeli::StringReader>(serialized));
+  SplitProtoManifest manifest;
+  ASSERT_TRUE(record_reader.ReadRecord(manifest));
+  EXPECT_EQ(manifest.records_size(), 7);
+
+  GpuExecutableProto deserialized;
+  ASSERT_OK(ReadSplitProto(
+      std::make_unique<riegeli::StringReader<>>(serialized), deserialized));
+  EXPECT_THAT(deserialized, EqualsProto(initial_executable));
+}
+
+TEST(SplitGpuExecutableWriterTest, ChunksCustomCallThunksAndPreservesOrder) {
+  GpuExecutableProto initial_executable;
+  initial_executable.set_module_name("chunked_custom_call_thunks");
+  for (int i = 0; i < 4; ++i) {
+    gpu::ThunkProto* thunk = initial_executable.add_thunks();
+    thunk->mutable_thunk_info()->set_thunk_id(200 + i);
+    auto* custom_call = thunk->mutable_custom_call_thunk();
+    custom_call->set_target_name("custom_kernel");
+    custom_call->set_opaque(std::string(64, static_cast<char>('a' + i)));
+  }
+
+  std::string serialized;
+  ASSERT_OK(WriteSplitGpuExecutable(
+      initial_executable,
+      std::make_unique<riegeli::StringWriter<>>(&serialized),
+      /*max_thunk_chunk_bytes=*/128));
+
+  riegeli::RecordReader record_reader(
+      riegeli::Maker<riegeli::StringReader>(serialized));
+  SplitProtoManifest manifest;
+  ASSERT_TRUE(record_reader.ReadRecord(manifest));
+  // 4 ~90 B custom-call thunks exceed 128 B paired, so 4 single-thunk chunks
+  // are emitted beyond the 4 baseline records = 8 records total.
+  EXPECT_EQ(manifest.records_size(), 8);
+
+  GpuExecutableProto deserialized;
+  ASSERT_OK(ReadSplitProto(
+      std::make_unique<riegeli::StringReader<>>(serialized), deserialized));
+  EXPECT_THAT(deserialized, EqualsProto(initial_executable));
+}
+
+TEST(SplitGpuExecutableWriterTest, MixedSmallOversizedSmallThunksChunkCleanly) {
+  GpuExecutableProto initial_executable;
+  initial_executable.set_module_name("mixed_oversized_thunk");
+  auto add_thunk = [&](int id, int annotation_len, char fill) {
+    gpu::ThunkProto* thunk = initial_executable.add_thunks();
+    thunk->mutable_thunk_info()->set_thunk_id(id);
+    thunk->mutable_thunk_info()->set_profile_annotation(
+        std::string(annotation_len, fill));
+  };
+  add_thunk(1, 16, 'a');   // small (< 64 B)
+  add_thunk(2, 120, 'b');  // oversized (> 64 B)
+  add_thunk(3, 16, 'c');   // small following oversized
+
+  std::string serialized;
+  ASSERT_OK(WriteSplitGpuExecutable(
+      initial_executable,
+      std::make_unique<riegeli::StringWriter<>>(&serialized),
+      /*max_thunk_chunk_bytes=*/64));
+
+  riegeli::RecordReader record_reader(
+      riegeli::Maker<riegeli::StringReader>(serialized));
+  SplitProtoManifest manifest;
+  ASSERT_TRUE(record_reader.ReadRecord(manifest));
+  // Baseline 4 records + 3 thunk chunks ([small], [oversized], [small]) = 7.
+  EXPECT_EQ(manifest.records_size(), 7);
+
+  GpuExecutableProto deserialized;
+  ASSERT_OK(ReadSplitProto(
+      std::make_unique<riegeli::StringReader<>>(serialized), deserialized));
+  EXPECT_THAT(deserialized, EqualsProto(initial_executable));
+}
+
+TEST(SplitGpuExecutableWriterTest, ThunksWithinThresholdStayInTailRecord) {
+  GpuExecutableProto initial_executable;
+  initial_executable.set_module_name("within_threshold");
+  gpu::ThunkProto* thunk = initial_executable.add_thunks();
+  thunk->mutable_thunk_info()->set_thunk_id(7);
+  thunk->mutable_thunk_info()->set_profile_annotation(std::string(20, 'z'));
+  // Exact serialized size of `thunks` in `initial_executable` is `ByteSizeLong`
+  // of a wrapper containing only that thunk.
+  GpuExecutableProto thunks_only;
+  *thunks_only.add_thunks() = initial_executable.thunks(0);
+  const size_t exact_wire_bytes = thunks_only.ByteSizeLong();
+
+  std::string serialized;
+  ASSERT_OK(WriteSplitGpuExecutable(
+      initial_executable,
+      std::make_unique<riegeli::StringWriter<>>(&serialized),
+      /*max_thunk_chunk_bytes=*/exact_wire_bytes));
+
+  riegeli::RecordReader record_reader(
+      riegeli::Maker<riegeli::StringReader>(serialized));
+  SplitProtoManifest manifest;
+  ASSERT_TRUE(record_reader.ReadRecord(manifest));
+  // At exact threshold, no thunk offload records are emitted (4 baseline).
+  EXPECT_EQ(manifest.records_size(), 4);
+
+  GpuExecutableProto deserialized;
+  ASSERT_OK(ReadSplitProto(
+      std::make_unique<riegeli::StringReader<>>(serialized), deserialized));
+  EXPECT_THAT(deserialized, EqualsProto(initial_executable));
+}
+
+TEST(SplitGpuExecutableWriterTest, SingleOversizedThunkOffloadsCleanly) {
+  GpuExecutableProto initial_executable;
+  initial_executable.set_module_name("single_oversized_thunk");
+  gpu::ThunkProto* thunk = initial_executable.add_thunks();
+  thunk->mutable_thunk_info()->set_thunk_id(42);
+  thunk->mutable_thunk_info()->set_profile_annotation(std::string(200, 'x'));
+
+  std::string serialized;
+  ASSERT_OK(WriteSplitGpuExecutable(
+      initial_executable,
+      std::make_unique<riegeli::StringWriter<>>(&serialized),
+      /*max_thunk_chunk_bytes=*/64));
+
+  riegeli::RecordReader record_reader(
+      riegeli::Maker<riegeli::StringReader>(serialized));
+  SplitProtoManifest manifest;
+  ASSERT_TRUE(record_reader.ReadRecord(manifest));
+  // Baseline 4 records + 1 offloaded thunk record = 5.
+  EXPECT_EQ(manifest.records_size(), 5);
+
+  GpuExecutableProto deserialized;
+  ASSERT_OK(ReadSplitProto(
+      std::make_unique<riegeli::StringReader<>>(serialized), deserialized));
+  EXPECT_THAT(deserialized, EqualsProto(initial_executable));
+}
+
+TEST(SplitGpuExecutableWriterTest, RejectsZeroMaxThunkChunkBytes) {
+  GpuExecutableProto initial_executable;
+  std::string serialized;
+  EXPECT_THAT(WriteSplitGpuExecutable(
+                  initial_executable,
+                  std::make_unique<riegeli::StringWriter<>>(&serialized),
+                  /*max_thunk_chunk_bytes=*/0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
