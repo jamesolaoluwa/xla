@@ -56,11 +56,13 @@ mlir::LogicalResult GetFusedAddUnit(mlir::Operation* op,
                                     mlir::Operation*& add_op,
                                     mlir::Value& accumulator);
 
-// Canonicalizes a dot operand to match Triton hardware rank (2D).
-mlir::LogicalResult CanonicalizeOperand(mlir::ImplicitLocOpBuilder& b,
-                                        mlir::Value& operand,
-                                        int64_t contracting_dim_idx,
-                                        DotOperandSide side);
+// Canonicalizes a dot operand to match Triton hardware rank (2D). For a scale,
+// pass its data operand as `counterpart_operand`: only unit dims that are also
+// unit there are dropped.
+mlir::LogicalResult CanonicalizeOperand(
+    mlir::ImplicitLocOpBuilder& b, mlir::Value& operand,
+    int64_t contracting_dim_idx, DotOperandSide side,
+    TensorValue counterpart_operand = nullptr);
 
 // Aligns the MJIR rank of a fused AddOp after hardware math lowering by
 // inserting rank-restoration reshapes.
