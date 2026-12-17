@@ -1955,9 +1955,9 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
     GTEST_SKIP() << "Client does not support swap memory space.";
   }
 
-  // Use 128-element chunks (granule multiples) so these 1D S32 shapes have
-  // unpadded physical byte layouts (T(512)/T(256) on TPU) matching CPU and GPU.
-  constexpr int64_t kTileElems = 128;
+  // Use 1024-element chunks so both 1D S32 shapes share the same unpadded
+  // physical layout (T(1024) on TPU, untiled on CPU and GPU).
+  constexpr int64_t kTileElems = 1024;
   constexpr int64_t kTotalElems = 4 * kTileElems;
   constexpr int64_t kSliceElems = 2 * kTileElems;
   std::vector<int32_t> src_values(kTotalElems);
@@ -1966,7 +1966,7 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_buf,
                        client->BufferFromHostLiteral(src_literal, *swap_space));
 
-  // Gather tiles 0 ([0..128)) and 2 ([256..384)) with a 2-tile stride.
+  // Gather tiles 0 and 2 with a 2-tile stride.
   constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
   constexpr int64_t kTotalBytes = kTotalElems * sizeof(int32_t);
   StridedGather gather(StridedGather::Spec{
@@ -2027,9 +2027,9 @@ TEST_P(PjRtClientSwapCrossMemorySliceTest, CopySlice) {
     GTEST_SKIP() << "Client does not support required memory spaces.";
   }
 
-  // Use 128-element chunks (granule multiples) so these 1D S32 shapes have
-  // unpadded physical byte layouts (T(512)/T(256) on TPU) matching CPU and GPU.
-  constexpr int64_t kTileElems = 128;
+  // Use 1024-element chunks so both 1D S32 shapes share the same unpadded
+  // physical layout (T(1024) on TPU, untiled on CPU and GPU).
+  constexpr int64_t kTileElems = 1024;
   constexpr int64_t kTotalElems = 4 * kTileElems;
   constexpr int64_t kSliceElems = 2 * kTileElems;
   constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
@@ -2074,7 +2074,7 @@ TEST_P(PjRtClientSwapCrossMemorySliceTest, UpdateSlice) {
     GTEST_SKIP() << "Client does not support required memory spaces.";
   }
 
-  constexpr int64_t kTileElems = 128;
+  constexpr int64_t kTileElems = 1024;
   constexpr int64_t kTotalElems = 4 * kTileElems;
   constexpr int64_t kSliceElems = 2 * kTileElems;
   constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
