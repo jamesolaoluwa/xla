@@ -21,8 +21,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/shape_util.h"
 #include "xla/status_macros.h"
-#include "xla/tsl/platform/errors.h"
 
 namespace xla {
 
@@ -44,13 +44,30 @@ absl::StatusOr<bool> StripMemoryPlacementAnnotations::RunImpl(
             << "Memory placement custom call should have exactly one operand: "
             << instruction->ToString();
         HloInstruction* operand = instruction->mutable_operand(0);
-        if (instruction->has_sharding() && !operand->has_sharding()) {
-          operand->set_sharding(instruction->sharding());
+        TF_RET_CHECK(
+            ShapeUtil::Compatible(instruction->shape(), operand->shape()))
+            << "Memory placement custom call shape must match operand shape: "
+            << instruction->ToString();
+        HloInstruction* replacement = operand;
+        if (instruction->has_sharding()) {
+          if (!operand->has_sharding()) {
+            operand->copy_sharding(instruction);
+          } else if (instruction->shape().IsArray() &&
+                     instruction->sharding() != operand->sharding()) {
+            // Preserve the resharding boundary via a copy without propagating
+            // memory-placement frontend attributes.
+            replacement =
+                computation->AddInstruction(HloInstruction::CreateUnary(
+                    instruction->shape(), HloOpcode::kCopy, operand));
+            replacement->copy_sharding(instruction);
+            replacement->set_metadata(instruction->metadata());
+            replacement->CopyOriginalValue(instruction);
+          }
         }
-        ABSL_RETURN_IF_ERROR(instruction->ReplaceAllUsesWith(operand));
+        ABSL_RETURN_IF_ERROR(instruction->ReplaceAllUsesWith(replacement));
         // If the instruction is the root, update the computation's root.
         if (computation->root_instruction() == instruction) {
-          computation->set_root_instruction(operand);
+          computation->set_root_instruction(replacement);
         }
         // Remove the custom call instruction.
         ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(instruction));
